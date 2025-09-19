@@ -1,0 +1,306 @@
+!pip install openai
+!pip install yfinance --upgrade --no-cache-dir
+!pip install requests-cache
+!pip install requests_ratelimiter
+!pip install yfinance requests_cache requests_ratelimiter pyrate_limiter
+pip install -U google-generativeai
+
+%%writefile app.py
+
+####GEMINI_FIXED_ALLOCATION_SCOPED####
+
+%%writefile app.py
+import streamlit as st
+from datetime import datetime
+from PIL import Image
+import yfinance as yf
+import base64
+import requests
+import json
+import numpy as np
+import google.genai as genai  # Gemini API library - updated import
+
+from requests import Session
+from requests_cache import CacheMixin, SQLiteCache
+from requests_ratelimiter import LimiterMixin, MemoryQueueBucket
+from pyrate_limiter import Duration, RequestRate, Limiter
+
+# Initialize Gemini API client - Updated Client Initialization
+GOOGLE_API_KEY = 'AIzaSyDEL-3lN14yAJerxtTiYNMNROMo3o_d_9c' # Replace with your Google API key
+genai_client = genai.Client(
+    api_key=GOOGLE_API_KEY,
+    http_options={'api_version':'v1alpha'}
+)
+
+MODEL_NAME = "gemini-2.0-flash-thinking-exp" # Model name as per instructions
+
+# Step 3: Caching/Rate-Limiting Implementation (unchanged)
+class CachedLimiterSession(CacheMixin, LimiterMixin, Session):
+    pass
+
+# Create cached session with rate limiting (unchanged)
+session = CachedLimiterSession(
+    limiter=Limiter(RequestRate(2, Duration.SECOND*5)),
+    bucket_class=MemoryQueueBucket,
+    backend=SQLiteCache("yfinance_cache.sqlite"),
+)
+yf.Ticker.session = session  # Set global session for all yfinance requests
+
+st.title("AI Trading Assistant with Kelly Optimization (Gemini Flash Thinking)")
+
+def get_current_time():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+# Initialize session state (unchanged)
+if "openai_model" not in st.session_state: # Renamed session state key for clarity
+    st.session_state["openai_model"] = MODEL_NAME # Store Gemini model name
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+if "tool_setup" not in st.session_state:
+    st.session_state.tool_setup = False
+
+# ========== KELLY FUNCTIONS (unchanged) ==========
+def calculate_kelly(win_prob, win_return, loss_return=1):
+    """Calculate Kelly Criterion position sizing"""
+    try:
+        edge = win_prob * win_return - (1 - win_prob) * abs(loss_return)
+        return edge / win_return if win_return != 0 else 0.0
+    except:
+        return 0.0
+
+def calculate_win_probability(ticker_data):
+    """Calculate win probability based on technical factors"""
+    rsi = ticker_data.get('RSI', 50)
+    ma50 = ticker_data.get('50MA', 0)
+    current_price = ticker_data.get('price', 0)
+
+    # Weighted probability model
+    rsi_prob = 0.7 if 30 < rsi < 70 else 0.5  # Neutral RSI range
+    ma_prob = 0.6 if current_price > ma50 else 0.4
+    volume_prob = 0.55 if ticker_data.get('volume', 0) > 1e6 else 0.45
+
+    return (rsi_prob * 0.4) + (ma_prob * 0.4) + (volume_prob * 0.2)
+
+def calculate_rsi(hist, period=14):
+    """Calculate Relative Strength Index (RSI)"""
+    delta = hist['Close'].diff()
+    up, down = delta.copy(), delta.copy()
+    up[up < 0] = 0
+    down[down > 0] = 0
+    roll_up = up.rolling(period).mean()
+    roll_down = down.abs().rolling(period).mean()
+
+    rs = roll_up / roll_down
+    return 100.0 - (100.0 / (1.0 + rs))
+
+# ========== MODIFIED ANALYSIS FUNCTIONS (unchanged) ==========
+def analyze_trends(ticker):
+    """Enhanced analysis with Kelly inputs"""
+    try:
+        stock = yf.Ticker(ticker)
+        hist = stock.history(period="1mo")
+
+        ma50 = hist['Close'].rolling(50).mean().iloc[-1]
+        ma200 = hist['Close'].rolling(200).mean().iloc[-1]
+        rsi = calculate_rsi(hist).iloc[-1]
+
+        # Calculate volatility for risk/reward ratio
+        returns = np.log(hist['Close']/hist['Close'].shift(1))
+        volatility = returns.std() * np.sqrt(252)  # Annualized
+
+        return {
+            "price": hist['Close'].iloc[-1],
+            "50MA": ma50,
+            "200MA": ma200,
+            "RSI": rsi,
+            "volatility": volatility,
+            "volume": hist['Volume'].mean()
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+# ========== ENHANCED RESPONSE GENERATION (UPDATED ALLOCATION CALCULATION) ==========
+def generate_trade_recommendation(ticker_data, portfolio_value): # ADD portfolio_value as input
+    """Generate recommendation with Kelly integration"""
+    win_prob = calculate_win_probability(ticker_data)
+    risk_reward = 2.0  # Default 2:1 ratio
+    kelly = calculate_kelly(win_prob, risk_reward)
+
+    # Calculate recommended allocation in dollars based on Kelly and portfolio value
+    recommended_allocation_dollars = portfolio_value * kelly
+    recommended_allocation_percent = kelly * 100 # Keep percentage for display, but use dollars for actual allocation
+
+    analysis = f"""
+    **{ticker_data['ticker']} Analysis** (${ticker_data['price']:.2f})
+    - Technical Score: {(win_prob*100):.1f}%
+    - Recommended Allocation: ${recommended_allocation_dollars:.2f} ({(recommended_allocation_percent):.1f}% of portfolio)
+    - Risk/Reward: 1:{risk_reward:.1f}
+    - Volatility: {(ticker_data['volatility']*100):.1f}% annualized
+    - 50MA: ${ticker_data['50MA']:.2f} | RSI: {ticker_data['RSI']:.1f}
+
+    Strategy: {'Long' if ticker_data['price'] > ticker_data['50MA'] else 'Short'}
+    with stop-loss at ${ticker_data['price']*(1 - kelly/2):.2f}
+    and take-profit at ${ticker_data['price']*(1 + kelly*risk_reward):.2f}
+    """
+    return analysis
+
+def get_market_data_analysis(portfolio_value): # ADD portfolio_value as input
+    # Get market data for tickers
+    tickers_to_analyze = ["MSFT", "AAPL", "GOOG", "SPY", "AMZN", "NVDA", "TSLA", "JPM", "JNJ", "V", "WMT", "BAC", "UNH", "MA", "PG"] # Expanded ticker list
+    market_data = {ticker: analyze_trends(ticker)
+                 for ticker in tickers_to_analyze}
+
+    # Generate recommendations
+    recommendations = []
+    for ticker, data in market_data.items():
+        if "error" not in data:
+            data["ticker"] = ticker
+            recommendations.append(generate_trade_recommendation(data, portfolio_value)) # Pass portfolio_value here
+
+    full_response = "\n\n".join(recommendations)
+    return full_response
+
+
+# ========== MAIN APP ==========
+st.title("AI Trading Assistant with Kelly Optimization (Gemini Flash Thinking)")
+
+# Step 5: UI Enhancements - Add sidebar market watch AND PORTFOLIO INPUT AT THE TOP
+st.sidebar.header("Portfolio Management")
+
+# Portfolio controls - DEFINED HERE, ABOVE MAIN CHAT LOGIC
+portfolio_value = st.sidebar.number_input("Total Portfolio Value ($)",
+                                        min_value=1000,
+                                        value=10000,
+                                        step=1000)
+
+st.sidebar.header("Live Market Watch")
+def update_sidebar():
+    for ticker in ["MSFT", "AAPL", "GOOG", "SPY"]:
+        try:
+            stock = yf.Ticker(ticker)
+            hist = stock.history(period='2d')
+            if not hist.empty:
+                price = hist['Close'].iloc[-1]
+                prev_price = hist['Close'].iloc[0]
+                change = ((price - prev_price)/prev_price)*100
+                st.sidebar.metric(
+                    label=ticker,
+                    value=f"${price:.2f}",
+                    delta=f"{change:.2f}%",
+                    help=f"24h price movement for {ticker}"
+                )
+        except Exception as e:
+            st.sidebar.error(f"Error loading {ticker} data")
+
+update_sidebar()
+
+# System prompt setup (FROM DEEPSEEK - Adapted for Gemini Flash Thinking)
+if st.session_state.tool_setup:
+    st.session_state.tool_setup = False
+    market_analysis_initial = get_market_data_analysis(portfolio_value) # Pass portfolio_value here
+    st.session_state.messages.append({"role": "system", "content": f"""
+    You are a hedge fund manager combining technical analysis with Kelly Criterion for optimal trading strategies on a range of major stocks: MSFT, AAPL, GOOG, SPY, AMZN, NVDA, TSLA, JPM, JNJ, V, WMT, BAC, UNH, MA, and PG. # Updated system prompt for expanded tickers
+
+    Current Market Analysis ({get_current_time()}):\n{market_analysis_initial}
+
+    When providing trade recommendations, consider:
+    - Objectives - ask the user how much percentage they want to allocate to A. Growth, B. Growth + Dividends, C. Dividends
+    - Ask the user about any preferred sectors they want or advise them if they are unsure
+    - Specific entry and exit prices.
+    - Position sizing based on Kelly Criterion and portfolio risk.
+    - Technical justification using indicators like RSI and Moving Averages.
+    - Probability estimates for trade success based on technical analysis.
+    - Risk management strategies, including stop-loss and take-profit levels.
+    - Consider alternative market scenarios and adjust recommendations accordingly.
+    - Use a buy and hold strategy only and a long strategy
+    - Try to follow the basic concept of investments diversification when necessary.
+    - Use a comprehensive trading strategy would typically involve a broader range of fundamental and technical analysis, as well as macroeconomic considerations.
+    - Generate a risk profile for the user after they have decided what they want to invest in. Generate this risk profile in a spreadsheet format.
+
+    Respond concisely but with sufficient detail for clear trading decisions. Format recommendations for easy interpretation, similar to the Technical Analysis section provided.
+    """})
+
+
+# Chat interface (unchanged)
+for message in st.session_state.messages:
+    if message["role"] not in ["system", "assistant"]:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+
+# Image handling (Adapted for Gemini API - Flash Thinking)
+uploaded_image = st.file_uploader("Upload market chart", type=["jpg", "jpeg", "png"])
+if uploaded_image:
+    image = Image.open(uploaded_image)
+    st.image(image, use_column_width=True)
+    img_bytes = uploaded_image.getvalue()
+
+    gemini_response = genai_client.models.generate_content( # Updated to use genai_client
+        model=MODEL_NAME, # Explicitly using the Flash Thinking model name
+        contents=[ # Using 'contents' as per documentation examples, which is a list
+            "Analyze this trading chart and provide insights based on technical indicators and Kelly Criterion, considering current market conditions from the system prompt:",
+            {"mime_type": uploaded_image.type, "data": img_bytes}
+        ]
+    )
+    st.write(gemini_response.text)
+
+
+# ========== MAIN CHAT LOGIC -  portfolio_value IS NOW DEFINED BEFORE USE ==========
+if prompt := st.chat_input("Ask trading question:", key="chat_input"): # Added key for streamlit error
+    # Step 4: Enhanced response generation
+    current_data_for_prompt = get_market_data_analysis(portfolio_value) # Pass portfolio_value here
+    enhanced_prompt = f"""
+    User Question: {prompt}
+
+    Current Market Analysis:\n{current_data_for_prompt}
+
+    Based on the above analysis and your training as a hedge fund manager using Kelly Criterion and technical indicators, provide a detailed trading recommendation.
+    """
+
+    st.session_state.messages.append({"role": "user", "content": enhanced_prompt})
+
+    with st.chat_message("user"):
+        st.markdown(prompt)
+
+    with st.chat_message("assistant"):
+        # Real-time metrics display (moved before AI response) (unchanged)
+        st.subheader("Current Price Charts")
+        cols = st.columns(4)
+        tickers = ["MSFT", "AAPL", "GOOG", "SPY"] # Keep sidebar tickers as original 4
+        for i, ticker in enumerate(tickers):
+            with cols[i]:
+                try:
+                    stock = yf.Ticker(ticker)
+                    hist = stock.history(period='1d', interval='5m')
+                    if not hist.empty:
+                        st.line_chart(hist['Close'])
+                        st.caption(f"{ticker} 1D Price")
+                except Exception as e:
+                    st.error(f"Chart error: {ticker}")
+
+        # Gemini response generation (Adapted for Gemini API - Flash Thinking and Chats API)
+        chat = genai_client.chats.create(model=MODEL_NAME) # Create a chat session
+
+        import google.genai as genai  # THESE LINES ARE ADDED
+        print(f"google-generativeai version: {genai.__version__}")
+
+        import inspect # THESE LINES ARE ADDED
+        signature = inspect.signature(chat.send_message)
+        print(f"Signature of chat.send_message: {signature}")
+
+        gemini_response = chat.send_message( # Use chat.send_message for multi-turn conversation
+            enhanced_prompt # Send the enhanced prompt as positional argument for older versions
+        )
+
+        analysis = gemini_response.text
+
+        st.markdown("### Technical Analysis") # Added Technical Analysis section title before writing analysis (unchanged)
+        st.write(get_market_data_analysis(portfolio_value)) # Pass portfolio_value here - important!
+        st.markdown("### AI Recommendation") # Added AI Recommendation section title (unchanged)
+        st.write(analysis)
+        st.session_state.messages.append({"role": "assistant", "content": analysis})
+
+!echo "--- START OF CONSOLE OUTPUT TEST ---"
+!streamlit run app.py &>/content/logs.txt & npx localtunnel --port 8501 & curl ipv4.icanhazip.com
+
